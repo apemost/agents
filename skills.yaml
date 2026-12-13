@@ -13,6 +13,9 @@ skills:
 - name: archify
   source_type: github
   source_url: https://github.com/tt-a1i/archify.git
+- name: asd-ste100
+  source_type: github
+  source_url: https://github.com/danyuchn/asd-ste100-skill.git
 - name: brandkit
   source_type: github
   source_url: https://github.com/leonxlnx/imagegen-skills.git
@@ -148,6 +151,9 @@ skills:
 - name: imagegen-frontend-web
   source_type: github
   source_url: https://github.com/leonxlnx/imagegen-skills.git
+- name: implement
+  source_type: github
+  source_url: https://github.com/mattpocock/skills.git
 - name: improve-codebase-architecture
   source_type: github
   source_url: https://github.com/mattpocock/skills.git
@@ -166,6 +172,9 @@ skills:
 - name: pptx
   source_type: github
   source_url: https://github.com/anthropics/skills.git
+- name: pr
+  source_type: github
+  source_url: https://github.com/mattpocock/skills.git
 - name: prd
   source_type: github
   source_url: https://github.com/github/awesome-copilot.git
@@ -196,6 +205,9 @@ skills:
 - name: verification-before-completion
   source_type: github
   source_url: https://github.com/obra/superpowers.git
+- name: writing-for-agents
+  source_type: github
+  source_url: https://github.com/mattpocock/skills.git
 - name: xlsx
   source_type: github
   source_url: https://github.com/anthropics/skills.git
