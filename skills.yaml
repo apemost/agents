@@ -16,6 +16,9 @@ skills:
 - name: brandkit
   source_type: github
   source_url: https://github.com/leonxlnx/taste-skill.git
+- name: code-review
+  source_type: github
+  source_url: https://github.com/mattpocock/skills.git
 - name: codebase-design
   source_type: github
   source_url: https://github.com/mattpocock/skills.git
@@ -58,6 +61,9 @@ skills:
 - name: design-taste-frontend
   source_type: github
   source_url: https://github.com/leonxlnx/taste-skill.git
+- name: diagnosing-bugs
+  source_type: github
+  source_url: https://github.com/mattpocock/skills.git
 - name: docx
   source_type: github
   source_url: https://github.com/anthropics/skills.git
@@ -169,6 +175,9 @@ skills:
 - name: redesign-existing-projects
   source_type: github
   source_url: https://github.com/leonxlnx/taste-skill.git
+- name: research
+  source_type: github
+  source_url: https://github.com/mattpocock/skills.git
 - name: sentry-cli
   source_type: well-known
   source_url: https://cli.sentry.dev
@@ -178,15 +187,12 @@ skills:
 - name: skill-doctor
   source_type: github
   source_url: https://github.com/warpdotdev/common-skills.git
-- name: systematic-debugging
-  source_type: github
-  source_url: https://github.com/obra/superpowers.git
 - name: task-manager
   source_type: github
   source_url: https://github.com/apemost/skills.git
-- name: test-driven-development
+- name: tdd
   source_type: github
-  source_url: https://github.com/obra/superpowers.git
+  source_url: https://github.com/mattpocock/skills.git
 - name: use-subagents
   source_type: github
   source_url: https://github.com/apemost/skills.git
