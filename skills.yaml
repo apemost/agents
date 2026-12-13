@@ -15,7 +15,7 @@ skills:
   source_url: https://github.com/tt-a1i/archify.git
 - name: brandkit
   source_type: github
-  source_url: https://github.com/leonxlnx/taste-skill.git
+  source_url: https://github.com/leonxlnx/imagegen-skills.git
 - name: code-review
   source_type: github
   source_url: https://github.com/mattpocock/skills.git
@@ -144,10 +144,10 @@ skills:
   source_url: https://github.com/op7418/humanizer-zh.git
 - name: imagegen-frontend-mobile
   source_type: github
-  source_url: https://github.com/leonxlnx/taste-skill.git
+  source_url: https://github.com/leonxlnx/imagegen-skills.git
 - name: imagegen-frontend-web
   source_type: github
-  source_url: https://github.com/leonxlnx/taste-skill.git
+  source_url: https://github.com/leonxlnx/imagegen-skills.git
 - name: improve-codebase-architecture
   source_type: github
   source_url: https://github.com/mattpocock/skills.git
@@ -172,9 +172,6 @@ skills:
 - name: prototype
   source_type: github
   source_url: https://github.com/mattpocock/skills.git
-- name: redesign-existing-projects
-  source_type: github
-  source_url: https://github.com/leonxlnx/taste-skill.git
 - name: research
   source_type: github
   source_url: https://github.com/mattpocock/skills.git
