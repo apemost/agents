@@ -16,11 +16,3 @@ hide_rate_limit_model_nudge = true
 
 [tui]
 show_tooltips = false
-
-[[hooks.SessionStart]]
-matcher = "^compact$"
-
-[[hooks.SessionStart.hooks]]
-type = "command"
-command = "python3 ~/.codex/hooks/session-start-task-manager.py"
-statusMessage = "Restoring task guidance"

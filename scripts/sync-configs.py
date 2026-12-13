@@ -19,6 +19,7 @@ from typing import Any, TextIO
 
 import tomlkit
 from tomlkit.exceptions import ParseError
+from tomlkit.items import AoT, Array, InlineTable
 
 
 @dataclass(frozen=True)
@@ -39,8 +40,14 @@ class WriteOperation:
     write_path: Path
     content: str
     original_content: str | None
-    existed: bool
-    changed: bool
+
+    @property
+    def existed(self) -> bool:
+        return self.original_content is not None
+
+    @property
+    def changed(self) -> bool:
+        return self.original_content != self.content
 
 
 @dataclass(frozen=True)
@@ -158,6 +165,16 @@ def _load_toml(text: str, path: Path) -> tomlkit.TOMLDocument:
         raise ConfigSyncError(f"invalid TOML in {path}: {error}") from error
 
 
+def _serialize_toml(
+    document: tomlkit.TOMLDocument, expected: dict[str, Any], target: Path
+) -> str:
+    """Validate the actual serialized document before staging a replacement."""
+    content = tomlkit.dumps(document)
+    if not _config_values_equal(_load_toml(content, target).unwrap(), expected):
+        raise ConfigSyncError(f"could not apply TOML patch to {target}")
+    return content
+
+
 def _merge_toml_items(target: Any, patch: Any) -> Any:
     if isinstance(target, MutableMapping) and isinstance(patch, MutableMapping):
         for key, patch_value in patch.items():
@@ -194,9 +211,7 @@ def _merge_toml(
         return target_text
 
     merged = _merge_toml_items(target, patch)
-    if not _config_values_equal(merged.unwrap(), expected):
-        raise ConfigSyncError(f"could not apply TOML patch to {target_path}")
-    return tomlkit.dumps(merged)
+    return _serialize_toml(merged, expected, target_path)
 
 
 def _resolve_write_path(target: Path) -> tuple[Path, bool]:
@@ -217,6 +232,60 @@ def _resolve_write_path(target: Path) -> tuple[Path, bool]:
     return target, False
 
 
+def _read_config_target(target: Path) -> tuple[Path, str | None]:
+    write_path, existed = _resolve_write_path(target)
+    try:
+        original = write_path.read_text(encoding="utf-8") if existed else None
+    except (OSError, UnicodeError) as error:
+        raise ConfigSyncError(f"cannot read config target {target}: {error}") from error
+    return write_path, original
+
+
+def _prepare_codex_plugin_skills(home: Path) -> list[WriteOperation]:
+    shared_skills = home / ".agents/skills"
+    skill_files = [
+        shared_skills / name / "SKILL.md" for name in ("task-manager", "use-subagents")
+    ]
+    installed = [path for path in skill_files if path.is_file()]
+    if not installed:
+        return []
+
+    codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    target = codex_home / "config.toml"
+    write_path, original = _read_config_target(target)
+    config = _load_toml(original or "", target)
+    skills = config.setdefault("skills", tomlkit.table())
+    if not isinstance(skills, MutableMapping):
+        raise ConfigSyncError(f"expected a skills table in {target}")
+    # Inline TOML requires its nested rules to use the inline array syntax.
+    empty_rules = tomlkit.array() if isinstance(skills, InlineTable) else tomlkit.aot()
+    rules = skills.setdefault("config", empty_rules)
+    if not isinstance(rules, (AoT, Array)) or any(
+        not isinstance(rule, MutableMapping) for rule in rules
+    ):
+        raise ConfigSyncError(f"expected an array of skills.config tables in {target}")
+
+    for skill_file in installed:
+        path = str(skill_file.resolve())
+        name = skill_file.parent.name
+        last_match = next(
+            (
+                rule
+                for rule in reversed(rules)
+                if rule.get("path") == path or rule.get("name") == name
+            ),
+            None,
+        )
+        if last_match is not None and last_match.get("enabled") is False:
+            continue
+        rule = tomlkit.inline_table() if isinstance(rules, Array) else tomlkit.table()
+        rule.update({"path": path, "enabled": False})
+        rules.append(rule)
+
+    content = _serialize_toml(config, config.unwrap(), target)
+    return [WriteOperation(target, write_path, content, original)]
+
+
 def _prepare_operations(repo_root: Path, home: Path) -> list[WriteOperation]:
     operations: list[WriteOperation] = []
     config_root = repo_root / "config"
@@ -235,13 +304,7 @@ def _prepare_operations(repo_root: Path, home: Path) -> list[WriteOperation]:
         if spec.xdg_config:
             target_root = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
         display_path = target_root / spec.target
-        write_path, existed = _resolve_write_path(display_path)
-        try:
-            target_text = write_path.read_text(encoding="utf-8") if existed else None
-        except (OSError, UnicodeError) as error:
-            raise ConfigSyncError(
-                f"cannot read config target {display_path}: {error}"
-            ) from error
+        write_path, target_text = _read_config_target(display_path)
 
         if spec.kind == "json":
             content = _merge_json(
@@ -262,14 +325,7 @@ def _prepare_operations(repo_root: Path, home: Path) -> list[WriteOperation]:
         else:
             raise ConfigSyncError(f"unsupported config type: {spec.kind}")
         operations.append(
-            WriteOperation(
-                display_path,
-                write_path,
-                content,
-                target_text,
-                existed,
-                target_text != content,
-            )
+            WriteOperation(display_path, write_path, content, target_text)
         )
     return operations
 
@@ -530,11 +586,20 @@ def main(arguments: list[str] | None = None) -> int:
         action="store_true",
         help="silently check for changes; exit 3 when nothing changed",
     )
+    mode.add_argument(
+        "--prefer-codex-plugin-skills",
+        action="store_true",
+        help="disable the two shared apemost skills in Codex after plugin installation",
+    )
     args = parser.parse_args(arguments if arguments is not None else [])
     repo_root = Path(__file__).resolve().parents[1]
     home = Path.home()
     try:
-        operations = _prepare_operations(repo_root, home)
+        operations = (
+            _prepare_codex_plugin_skills(home)
+            if args.prefer_codex_plugin_skills
+            else _prepare_operations(repo_root, home)
+        )
         if args.check:
             has_changes = any(operation.changed for operation in operations)
             return 0 if has_changes else PREVIEW_NO_CHANGES

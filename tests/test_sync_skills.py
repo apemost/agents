@@ -60,6 +60,7 @@ class SkillInstallerTests(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         """Run the installer with an isolated home and manifest."""
         env = os.environ.copy()
+        env.pop("XDG_STATE_HOME", None)
         env["HOME"] = str(self.home)
         if extra_env:
             env.update(extra_env)
@@ -165,6 +166,7 @@ class SkillInstallerTests(unittest.TestCase):
     def test_repository_manifest_previews_all_external_skills(self) -> None:
         """Catch a preview that omits or duplicates a declared skill."""
         env = os.environ.copy()
+        env.pop("XDG_STATE_HOME", None)
         env["HOME"] = str(self.home)
 
         result = subprocess.run(
@@ -187,6 +189,12 @@ class SkillInstallerTests(unittest.TestCase):
             command = shlex.split(line)
             self.assertEqual(command[:3], ["npx", "skills", "add"])
             source_url = command[3]
+            targets = [
+                command[index + 1]
+                for index, argument in enumerate(command[:-1])
+                if argument == "--agent"
+            ]
+            self.assertEqual(targets, manifest["agents"], source_url)
             planned_skills.extend(
                 (source_url, command[index + 1])
                 for index, argument in enumerate(command[:-1])
@@ -421,7 +429,7 @@ class SkillInstallerTests(unittest.TestCase):
         """Catch reinstalling skills when universal agents lack private links."""
         self.manifest.write_text(
             self.manifest.read_text(encoding="utf-8").replace(
-                "- codex\n", "- codex\n- antigravity-cli\n- kimi-code-cli\n- opencode\n"
+                "- codex\n", "- codex\n- kimi-code-cli\n- opencode\n"
             ),
             encoding="utf-8",
         )
@@ -441,6 +449,101 @@ class SkillInstallerTests(unittest.TestCase):
         )
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertFalse(log.exists())
+
+    def prepare_antigravity_skill(self) -> Path:
+        """Add Antigravity to alpha's targets and seed the shared installation."""
+        manifest = yaml.safe_load(self.manifest.read_text())
+        manifest["agents"].append("antigravity-cli")
+        manifest["skills"][0]["agents"] = ["codex", "antigravity-cli"]
+        manifest["skills"] = manifest["skills"][:1]
+        self.manifest.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+        self.write_installed_state("alpha")
+        target = self.home / ".gemini/config/skills/alpha"
+        target.parent.mkdir(parents=True)
+        return target
+
+    def test_scoped_update_preserves_private_antigravity_skills(self) -> None:
+        """The shared lock cannot prove ownership of Antigravity's private paths."""
+        target = self.prepare_antigravity_skill()
+        fake_bin, log = self.make_fake_toolchain()
+        env = {"PATH": str(fake_bin), "NPX_LOG": str(log)}
+        target.mkdir()
+        marker = target / "notes.md"
+        marker.write_text("keep me")
+
+        result = self.run_installer("--update", "--apply", extra_env=env)
+
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(str(target), result.stderr)
+        self.assertEqual(marker.read_text(), "keep me")
+        self.assertFalse(log.exists())
+
+    def test_antigravity_rejects_foreign_links_before_running_npx(self) -> None:
+        target = self.prepare_antigravity_skill()
+        fake_bin, log = self.make_fake_toolchain()
+        other = self.home / "my-skill"
+        target.symlink_to(other, target_is_directory=True)
+
+        for exists in (False, True):
+            with self.subTest(exists=exists):
+                if exists:
+                    other.mkdir()
+                result = self.run_installer(
+                    "--update",
+                    "--apply",
+                    extra_env={"PATH": str(fake_bin), "NPX_LOG": str(log)},
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(str(target), result.stderr)
+                self.assertEqual(target.readlink(), other)
+                self.assertFalse(log.exists())
+
+        # A shared alias to the same private directory does not establish ownership.
+        shared = self.home / ".agents/skills/alpha"
+        shared.rename(self.home / "saved-alpha")
+        shared.symlink_to(other, target_is_directory=True)
+        result = self.run_installer(
+            "--update",
+            "--apply",
+            extra_env={"PATH": str(fake_bin), "NPX_LOG": str(log)},
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(log.exists())
+
+    def test_private_agent_targets_also_protect_the_shared_copy(self) -> None:
+        """Multi-directory installs write shared files even without a shared agent."""
+        manifest = yaml.safe_load(self.manifest.read_text())
+        manifest["agents"] = ["claude-code", "antigravity-cli"]
+        self.manifest.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+        shared = self.home / ".agents/skills/alpha"
+        shared.mkdir(parents=True)
+        fake_bin, log = self.make_fake_toolchain()
+        result = self.run_installer(
+            "--apply", extra_env={"PATH": str(fake_bin), "NPX_LOG": str(log)}
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(str(shared), result.stderr)
+        self.assertFalse(log.exists())
+
+    def test_antigravity_repairs_missing_link_and_accepts_managed_link(self) -> None:
+        target = self.prepare_antigravity_skill()
+        missing = self.run_installer()
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertIn(
+            "--skill alpha --global --agent codex --agent antigravity-cli",
+            missing.stdout,
+        )
+
+        shared = self.home / ".agents/skills/alpha"
+        target.symlink_to(
+            os.path.relpath(shared, target.parent), target_is_directory=True
+        )
+        current = self.run_installer()
+        self.assertEqual(current.returncode, 0, current.stderr)
+        self.assertIn("No skill changes needed.", current.stdout)
+        update = self.run_installer("--update")
+        self.assertEqual(update.returncode, 0, update.stderr)
+        self.assertIn("--agent codex --agent antigravity-cli", update.stdout)
 
     def test_incremental_apply_repairs_missing_canonical_entry(self) -> None:
         """Catch a lock-only check that ignores a missing canonical skill."""

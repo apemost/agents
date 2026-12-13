@@ -99,18 +99,6 @@ prepare_skill_paths() {
   done
 }
 
-link_hooks() {
-  local source="${SCRIPT_DIR}/hooks/session-start-task-manager.py"
-  local targets=(
-    ~/.claude/hooks/session-start-task-manager.py
-    ~/.codex/hooks/session-start-task-manager.py
-  )
-  say_color "$COLOR_CYAN" "Installing client hook symlinks..."
-  for target in "${targets[@]}"; do
-    ensure_symlink "$source" "$target"
-  done
-}
-
 run_project_script() {
   local script="$1"
   shift
@@ -159,12 +147,48 @@ sync_agent_configs() {
   fi
 }
 
+sync_plugins() {
+  local source=apemost/skills plugin=apemost-skills@apemost
+
+  if command -v claude >/dev/null 2>&1; then
+    say_color "$COLOR_CYAN" "Syncing the apemost-skills plugin for Claude Code..."
+    claude plugin marketplace add "$source"
+    claude plugin marketplace update apemost
+    claude plugin install "$plugin" --scope user
+    claude plugin update "$plugin" --scope user
+  fi
+
+  if command -v codex >/dev/null 2>&1; then
+    say_color "$COLOR_CYAN" "Syncing the apemost-skills plugin for Codex..."
+    codex plugin marketplace add "$source"
+    codex plugin marketplace upgrade apemost
+    codex plugin add "$plugin"
+    run_project_script "scripts/sync-configs.py" --prefer-codex-plugin-skills
+    say_color "$COLOR_DIM" "  Review the task recovery hook in Codex with /hooks."
+  fi
+
+  if command -v opencode >/dev/null 2>&1; then
+    say_color "$COLOR_CYAN" "Syncing the apemost-skills plugin for OpenCode..."
+    opencode plugin add "github:${source}#main"
+
+    # Older installs linked this checkout's script, which may now be missing.
+    local config_dir="${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}"
+    local legacy_link="${config_dir}/plugins/apemost-skills.js"
+    local legacy_source="${SCRIPT_DIR}/config/opencode/plugins/apemost-skills.js"
+    if [[ -L "$legacy_link" && "$(readlink "$legacy_link")" == "$legacy_source" ]]; then
+      unlink "$legacy_link"
+      say_color "$COLOR_DIM" "  Removed old OpenCode plugin link → ${legacy_link}"
+    fi
+  fi
+}
+
 sync_skills() {
   local answer
-  if read -r -p "${COLOR_YELLOW}Sync skills? [y/N] ${COLOR_RESET}" answer &&
+  if read -r -p "${COLOR_YELLOW}Sync skills and plugins? [y/N] ${COLOR_RESET}" answer &&
     [[ "${answer}" =~ ^([yY]|[yY][eE][sS])$ ]]; then
     say_color "$COLOR_CYAN" "Syncing skills..."
     run_project_script "scripts/sync-skills.py" --update --apply
+    sync_plugins
   else
     say_color "$COLOR_YELLOW" "Skipped skill sync."
   fi
@@ -174,8 +198,6 @@ main() {
   prepare_skill_paths
   echo ""
   link_agents_md
-  echo ""
-  link_hooks
   echo ""
   sync_agent_configs
   echo ""

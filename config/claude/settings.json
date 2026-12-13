@@ -14,19 +14,6 @@
     "skill-creator@claude-plugins-official": true
   },
   "feedbackDrafts": "off",
-  "hooks": {
-    "SessionStart": [
-      {
-        "matcher": "compact",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/hooks/session-start-task-manager.py"
-          }
-        ]
-      }
-    ]
-  },
   "permissions": {
     "allow": [
       "Bash(GOTOOLCHAIN=local go build:*)",
@@ -102,8 +89,8 @@
       "Skill(find-docs)",
       "Skill(find-skills)",
       "Skill(git-commit)",
-      "Skill(task-manager)",
-      "Skill(use-subagents)",
+      "Skill(apemost-skills:task-manager)",
+      "Skill(apemost-skills:use-subagents)",
       "WebFetch(domain:*.readthedocs.io)",
       "WebFetch(domain:dart.dev)",
       "WebFetch(domain:developer.mozilla.org)",

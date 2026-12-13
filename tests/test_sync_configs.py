@@ -20,7 +20,6 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync-configs.py"
 INSTALL_SCRIPT = REPO_ROOT / "install.sh"
-TASK_MANAGER_HOOK = REPO_ROOT / "hooks/session-start-task-manager.py"
 SKILL_TARGET_DIRS = (
     Path(".agents/skills"),
     Path(".claude/skills"),
@@ -53,6 +52,7 @@ class SyncConfigsTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop("NO_COLOR", None)
         env.pop("CLICOLOR_FORCE", None)
+        env.pop("CODEX_HOME", None)
         env.pop("XDG_CONFIG_HOME", None)
         env["HOME"] = str(self.home)
         if extra_env:
@@ -173,7 +173,13 @@ class SyncConfigsTests(unittest.TestCase):
                     "custom": {"keep": True},
                     "effortLevel": "low",
                     "permissions": {"allow": ["Bash(stale-managed:*)"]},
-                }
+                    "hooks": {
+                        "SessionStart": [
+                            {"hooks": [{"type": "command", "command": "orca-hook"}]}
+                        ]
+                    },
+                },
+                indent=2,
             ),
         )
         self.write_home_file(
@@ -185,6 +191,11 @@ model_reasoning_effort = "low"
 [features]
 custom_feature = true
 memories = false
+
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "orca-hook"
 """,
         )
         self.write_home_file(
@@ -216,6 +227,13 @@ pattern = "Bash(stale-managed*)"
     def test_sync_applies_patch_ownership_semantics(self) -> None:
         self.seed_custom_configs()
 
+        preview = self.run_sync("--preview")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(
+            [line for line in preview.stdout.splitlines() if "orca-hook" in line],
+            [],
+        )
+
         result = self.run_sync()
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -233,23 +251,26 @@ pattern = "Bash(stale-managed*)"
             claude["permissions"]["allow"],
             claude_patch["permissions"]["allow"],
         )
-        self.assertEqual(claude["hooks"], claude_patch["hooks"])
+        self.assertIn(
+            "Skill(apemost-skills:task-manager)", claude["permissions"]["allow"]
+        )
+        self.assertIn(
+            "Skill(apemost-skills:use-subagents)", claude["permissions"]["allow"]
+        )
+        expected_hooks = {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "orca-hook"}]}]
+        }
+        self.assertEqual(claude["hooks"], expected_hooks)
 
         codex_path = self.home / ".codex/config.toml"
         codex_text = codex_path.read_text(encoding="utf-8")
         codex = tomllib.loads(codex_text)
-        codex_patch = tomllib.loads(
-            (REPO_ROOT / "config/codex/config.toml").read_text(encoding="utf-8")
-        )
         self.assertIn("# Keep this user comment", codex_text)
         self.assertEqual(codex["custom_value"], "keep")
         self.assertTrue(codex["features"]["custom_feature"])
         self.assertFalse(codex["features"]["memories"])
         self.assertEqual(codex["model_reasoning_effort"], "low")
-        self.assertEqual(
-            codex["hooks"]["SessionStart"],
-            codex_patch["hooks"]["SessionStart"],
-        )
+        self.assertEqual(codex["hooks"], expected_hooks)
 
         kimi_patch = tomllib.loads(
             (REPO_ROOT / "config/kimi-code/config.toml").read_text(encoding="utf-8")
@@ -280,6 +301,59 @@ prefix_rule(pattern=["custom"], decision="allow")
             (self.home / ".codex/rules/agent.rules").read_bytes(),
             (REPO_ROOT / "config/codex/rules/agent.rules").read_bytes(),
         )
+
+    def test_codex_plugin_preferences_preserve_settings_and_hooks(self) -> None:
+        """Exercise both inline and regular TOML with existing Orca hooks."""
+        skill = self.write_home_file(".agents/skills/task-manager/SKILL.md", "skill")
+        hook = (
+            '[[hooks.SessionStart]]\n'
+            '[[hooks.SessionStart.hooks]]\n'
+            'type = "command"\ncommand = "orca-hook"\ntimeout = 10\n'
+        )
+        for settings in (
+            "skills = {}",
+            "skills = { bundled = { enabled = false } }",
+            'skills = { config = [{ name = "custom", enabled = true }] }',
+            "skills.config = []",
+            "[skills]\nconfig = []",
+            '[[skills.config]]\nname = "custom"\nenabled = true',
+        ):
+            with self.subTest(settings=settings):
+                original = f"{settings}\n\n{hook}"
+                target = self.write_home_file(".codex/config.toml", original)
+                expected = tomllib.loads(original)
+                expected["skills"].setdefault("config", []).append(
+                    {"path": str(skill.resolve()), "enabled": False}
+                )
+
+                result = self.run_sync("--prefer-codex-plugin-skills")
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = target.read_text(encoding="utf-8")
+                self.assertEqual(tomllib.loads(first), expected)
+                again = self.run_sync("--prefer-codex-plugin-skills")
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), first)
+
+    def test_codex_plugin_preferences_reject_corrupt_serialization(self) -> None:
+        """Reject invalid TOML and valid output that lost the original hooks."""
+        self.write_home_file(".agents/skills/task-manager/SKILL.md", "skill")
+        original = '[[hooks.SessionStart]]\nmatcher = "startup"\n'
+        target = self.write_home_file(".codex/config.toml", original)
+        module = self.load_sync_module()
+        for output in ("skills = { config = path = 1 }", "skills = {}"):
+            with (
+                self.subTest(output=output),
+                patch.object(module.Path, "home", return_value=self.home),
+                patch.dict(os.environ, {"CODEX_HOME": str(target.parent)}),
+                patch.object(module.tomlkit, "dumps", return_value=output),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                result = module.main(["--prefer-codex-plugin-skills"])
+                self.assertEqual(result, 1)
+                self.assertIn(str(target), errors.getvalue())
+                self.assertEqual(target.read_text(encoding="utf-8"), original)
 
     def test_sync_replaces_patch_managed_json_lists(self) -> None:
         claude_patch = json.loads(
@@ -875,6 +949,16 @@ class InstallScriptTests(unittest.TestCase):
         )
         fake_npx.chmod(0o755)
         self.npx_log = self.home / "npx-commands.log"
+        self.plugin_log = self.home / "plugin-commands.log"
+
+    def write_plugin_cli(self, name: str) -> None:
+        executable = self.fake_bin / name
+        executable.write_text(
+            "#!/bin/sh\n"
+            'printf "%s %s\\n" "${0##*/}" "$*" >> "$PLUGIN_LOG"\n',
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
 
     def run_install(
         self,
@@ -888,10 +972,14 @@ class InstallScriptTests(unittest.TestCase):
         env = os.environ.copy()
         env.pop("NO_COLOR", None)
         env.pop("CLICOLOR_FORCE", None)
+        env.pop("CODEX_HOME", None)
+        env.pop("OPENCODE_CONFIG_DIR", None)
         env.pop("XDG_CONFIG_HOME", None)
+        env.pop("XDG_STATE_HOME", None)
         env["HOME"] = str(self.home)
-        env["PATH"] = f"{self.fake_bin}:{path or os.environ['PATH']}"
+        env["PATH"] = f"{self.fake_bin}:{path or '/usr/bin:/bin'}"
         env["NPX_LOG"] = str(self.npx_log)
+        env["PLUGIN_LOG"] = str(self.plugin_log)
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -904,16 +992,14 @@ class InstallScriptTests(unittest.TestCase):
             check=False,
         )
 
-    def installed_symlink_paths(self) -> list[Path]:
-        """Return every symlink managed by install.sh."""
+    def instruction_symlink_paths(self) -> list[Path]:
+        """Return the global instruction links created before optional skill sync."""
         return [
             self.home / ".claude/CLAUDE.md",
             self.home / ".codex/AGENTS.md",
             self.home / ".gemini/GEMINI.md",
             self.home / ".kimi-code/AGENTS.md",
             self.home / ".config/opencode/AGENTS.md",
-            self.home / ".claude/hooks/session-start-task-manager.py",
-            self.home / ".codex/hooks/session-start-task-manager.py",
         ]
 
     def test_installs_opencode_instructions_at_default_and_xdg_paths(self) -> None:
@@ -928,16 +1014,128 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertTrue(target.is_symlink())
                 self.assertEqual(target.resolve(), REPO_ROOT / "AGENTS.md")
 
-    def test_installs_client_specific_task_manager_hook_links(self) -> None:
-        result = self.run_install("n\n")
+    def test_skill_sync_installs_native_apemost_plugins(self) -> None:
+        self.write_plugin_cli("claude")
+        self.write_plugin_cli("codex")
 
-        claude_hook = self.home / ".claude/hooks/session-start-task-manager.py"
-        codex_hook = self.home / ".codex/hooks/session-start-task-manager.py"
+        declined = self.run_install("n\nn\nn\n")
+        self.assertEqual(declined.returncode, 0, declined.stderr)
+        self.assertFalse(self.plugin_log.exists())
+
+        result = self.run_install("n\nn\ny\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(claude_hook.is_symlink())
-        self.assertEqual(claude_hook.readlink(), TASK_MANAGER_HOOK)
-        self.assertTrue(codex_hook.is_symlink())
-        self.assertEqual(codex_hook.readlink(), TASK_MANAGER_HOOK)
+        self.assertTrue(self.plugin_log.is_file())
+        calls = self.plugin_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("claude plugin marketplace add apemost/skills", calls)
+        self.assertIn("claude plugin install apemost-skills@apemost --scope user", calls)
+        self.assertIn("codex plugin marketplace add apemost/skills", calls)
+        self.assertIn("codex plugin add apemost-skills@apemost", calls)
+        self.assertTrue(self.npx_log.is_file())
+        for directory in (".claude", ".codex"):
+            hook = self.home / directory / "hooks/session-start-task-manager.py"
+            self.assertFalse(hook.is_symlink())
+
+    def test_skill_sync_adds_opencode_recovery_alongside_existing_plugins(self) -> None:
+        self.write_plugin_cli("opencode")
+        root = self.home / "custom-config/opencode/plugins"
+        root.mkdir(parents=True)
+        existing = root / "apemost-skills.js"
+        existing.write_text("// user-owned\n", encoding="utf-8")
+        env = {"XDG_CONFIG_HOME": str(root.parent.parent)}
+
+        declined = self.run_install("n\nn\nn\n", extra_env=env)
+        self.assertEqual(declined.returncode, 0, declined.stderr)
+        self.assertFalse(self.plugin_log.exists())
+
+        result = self.run_install("n\nn\ny\n", extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.plugin_log.is_file())
+        self.assertEqual(
+            self.plugin_log.read_text(encoding="utf-8").splitlines(),
+            ["opencode plugin add github:apemost/skills#main"],
+        )
+        self.assertEqual(existing.read_text(encoding="utf-8"), "// user-owned\n")
+
+    def test_opencode_migrates_only_its_old_link_after_success(self) -> None:
+        config = self.home / "custom-opencode"
+        link = config / "plugins/apemost-skills.js"
+        link.parent.mkdir(parents=True)
+        old_source = REPO_ROOT / "config/opencode/plugins/apemost-skills.js"
+        link.symlink_to(old_source)
+        env = {"OPENCODE_CONFIG_DIR": str(config)}
+        self.write_plugin_cli("opencode")
+        executable = self.fake_bin / "opencode"
+        executable.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+
+        failed = self.run_install("n\nn\ny\n", extra_env=env)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(link.readlink(), old_source)
+
+        self.write_plugin_cli("opencode")
+        retried = self.run_install("n\nn\ny\n", extra_env=env)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertFalse(link.is_symlink())
+
+        other = self.home / "my-plugin.js"
+        link.symlink_to(other)
+        repeated = self.run_install("n\nn\ny\n", extra_env=env)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(link.readlink(), other)
+
+    def test_codex_prefers_plugin_skills_without_removing_shared_skills(self) -> None:
+        self.write_plugin_cli("codex")
+        shared = self.home / ".agents/skills"
+        names = ("task-manager", "use-subagents")
+        for name in names:
+            skill = shared / name / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(f"---\nname: {name}\n---\n", encoding="utf-8")
+            for directory in (".claude/skills", ".gemini/config/skills"):
+                link = self.home / directory / name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(skill.parent, target_is_directory=True)
+        (shared.parent / ".skill-lock.json").write_text(
+            json.dumps(
+                {
+                    "version": 3,
+                    "skills": {
+                        name: {
+                            "sourceType": "github",
+                            "sourceUrl": "https://github.com/apemost/skills.git",
+                        }
+                        for name in names
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        codex_config = self.home / "custom-codex/config.toml"
+        codex_config.parent.mkdir()
+        codex_config.write_text(
+            '[[skills.config]]\nname = "user-skill"\nenabled = false\n',
+            encoding="utf-8",
+        )
+        env = {"CODEX_HOME": str(codex_config.parent)}
+        for _ in range(2):
+            result = self.run_install("n\nn\ny\n", extra_env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = tomllib.loads(codex_config.read_text(encoding="utf-8"))
+            rules = config["skills"]["config"]
+            self.assertEqual(rules[0], {"name": "user-skill", "enabled": False})
+            self.assertCountEqual(
+                rules[1:],
+                [
+                    {"path": str((shared / name / "SKILL.md").resolve()), "enabled": False}
+                    for name in names
+                ],
+            )
+            for name in names:
+                self.assertTrue((shared / name / "SKILL.md").is_file())
+        calls = self.npx_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            [call for call in calls if "task-manager" in call or "use-subagents" in call],
+            ["skills update task-manager use-subagents --global --yes"] * 2,
+        )
 
     def test_existing_instruction_file_is_preserved_when_overwrite_declined(
         self,
@@ -1058,6 +1256,9 @@ class InstallScriptTests(unittest.TestCase):
             target = self.home / directory / "agent-browser/SKILL.md"
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("---\nname: agent-browser\n---\n", encoding="utf-8")
+        antigravity = self.home / ".gemini/config/skills/agent-browser"
+        antigravity.parent.mkdir(parents=True)
+        antigravity.symlink_to(skill.parent, target_is_directory=True)
         lock = self.home / ".agents/.skill-lock.json"
         lock.write_text(
             json.dumps(
@@ -1148,7 +1349,7 @@ class InstallScriptTests(unittest.TestCase):
 
                 self.assertEqual(result.returncode, 0, result.stderr)
                 config = json.loads(target.read_text(encoding="utf-8"))
-                self.assertIn("hooks", config)
+                self.assertNotIn("hooks", config)
                 self.assertTrue(config["custom"])
                 self.assertNotIn("Bash(custom:*)", config["permissions"]["allow"])
                 self.assertNotIn("Previewing agent config changes", result.stdout)
@@ -1346,7 +1547,7 @@ class InstallScriptTests(unittest.TestCase):
     def test_repeated_install_does_not_recreate_links_or_configs(self) -> None:
         first = self.run_install("yes\nyes\n")
         self.assertEqual(first.returncode, 0, first.stderr)
-        links = self.installed_symlink_paths()
+        links = self.instruction_symlink_paths()
         configs = [
             self.home / ".claude/settings.json",
             self.home / ".codex/config.toml",

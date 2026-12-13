@@ -19,12 +19,13 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = REPO_ROOT / "skills.yaml"
+SHARED_SKILL_DIR = Path(".agents/skills")
 GLOBAL_SKILL_DIRS = {
     "claude-code": Path(".claude/skills"),
-    "codex": Path(".agents/skills"),
-    "antigravity-cli": Path(".agents/skills"),
-    "kimi-code-cli": Path(".agents/skills"),
-    "opencode": Path(".agents/skills"),
+    "codex": SHARED_SKILL_DIR,
+    "antigravity-cli": Path(".gemini/config/skills"),
+    "kimi-code-cli": SHARED_SKILL_DIR,
+    "opencode": SHARED_SKILL_DIR,
 }
 
 
@@ -50,6 +51,7 @@ def _require_string(mapping: dict[str, Any], key: str, context: str) -> str:
 
 
 def _validate_manifest(manifest: dict[str, Any]) -> None:
+    """Validate the manifest and fill in the target agents for each skill."""
     if manifest.get("schema_version") != 1:
         raise ManifestError("schema_version must be 1")
     if manifest.get("scope") != "global":
@@ -79,6 +81,17 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
         name = _require_string(skill, "name", context)
         source_type = _require_string(skill, "source_type", context)
         source_url = _require_string(skill, "source_url", context)
+        targets = skill.setdefault("agents", agents)
+        if (
+            not isinstance(targets, list)
+            or not targets
+            or any(
+                not isinstance(agent, str) or agent not in seen_agents
+                for agent in targets
+            )
+            or len(set(targets)) != len(targets)
+        ):
+            raise ManifestError(f"{context}.agents must list distinct manifest agents")
         if name in seen_names:
             raise ManifestError(f"duplicate skill name: {name}")
         seen_names.add(name)
@@ -127,9 +140,15 @@ def _load_lock() -> dict[str, dict[str, Any]]:
     return data["skills"]
 
 
-def _is_current(
-    skill: dict[str, Any], entry: dict[str, Any] | None, agents: list[str]
-) -> bool:
+def _skill_directories(agents: list[str]) -> set[Path]:
+    """Include the canonical copy that backs multi-directory installs."""
+    directories = {GLOBAL_SKILL_DIRS[agent] for agent in agents}
+    if len(directories) > 1:
+        directories.add(SHARED_SKILL_DIR)
+    return directories
+
+
+def _is_current(skill: dict[str, Any], entry: dict[str, Any] | None) -> bool:
     if entry is None:
         return False
     source_type = skill["source_type"]
@@ -139,30 +158,52 @@ def _is_current(
     if entry.get(source_key) != skill["source_url"]:
         return False
     return all(
-        (Path.home() / GLOBAL_SKILL_DIRS[agent] / skill["name"] / "SKILL.md").is_file()
-        for agent in agents
+        (Path.home() / directory / skill["name"] / "SKILL.md").is_file()
+        for directory in _skill_directories(skill["agents"])
     )
 
 
-def _build_add_commands(
-    skills: list[dict[str, Any]], agents: list[str]
-) -> list[list[str]]:
-    groups: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
+def _build_add_commands(skills: list[dict[str, Any]]) -> list[list[str]]:
+    groups: OrderedDict[tuple[str, str, tuple[str, ...]], list[dict[str, Any]]] = (
+        OrderedDict()
+    )
     for skill in skills:
-        key = (skill["source_url"], skill["source_type"])
+        targets = tuple(skill["agents"])
+        key = (skill["source_url"], skill["source_type"], targets)
         groups.setdefault(key, []).append(skill)
 
     commands: list[list[str]] = []
-    for (source_url, _source_type), skills in groups.items():
+    for (source_url, _source_type, targets), skills in groups.items():
         command = ["npx", "skills", "add", source_url]
         for skill in skills:
             command.extend(("--skill", skill["name"]))
         command.append("--global")
-        for agent in agents:
+        for agent in targets:
             command.extend(("--agent", agent))
         command.append("--yes")
         commands.append(command)
     return commands
+
+
+def _check_skill_targets(skill: dict[str, Any], *, tracked: bool) -> None:
+    home = Path.home()
+    name = skill["name"]
+    for directory in _skill_directories(skill["agents"]):
+        target = home / directory / name
+        if not target.exists(follow_symlinks=False):
+            continue
+        if directory == GLOBAL_SKILL_DIRS["antigravity-cli"]:
+            # Resolve the parent only so a shared alias cannot authorize a private link.
+            shared = (home / SHARED_SKILL_DIR).resolve() / name
+            if target.is_symlink() and target.resolve() == shared:
+                continue
+            raise ManifestError(
+                f"refusing to replace private Antigravity skill: {target}"
+            )
+        if not tracked:
+            raise ManifestError(
+                f"existing skill {name} is not tracked in the user lock: {target}"
+            )
 
 
 def _plan_commands(
@@ -173,19 +214,13 @@ def _plan_commands(
     agents = manifest["agents"]
     for skill in manifest["skills"]:
         entry = lock.get(skill["name"])
-        if entry is None:
-            for agent in agents:
-                target = Path.home() / GLOBAL_SKILL_DIRS[agent] / skill["name"]
-                if target.exists() or target.is_symlink():
-                    raise ManifestError(
-                        f"existing skill {skill['name']} is not tracked in the user "
-                        f"lock: {target}"
-                    )
-        if _is_current(skill, entry, agents):
+        _check_skill_targets(skill, tracked=entry is not None)
+        # The update command has no --agent option for preserving an explicit scope.
+        if _is_current(skill, entry) and not (update and skill["agents"] != agents):
             current.append(skill["name"])
         else:
             pending.append(skill)
-    commands = _build_add_commands(pending, agents)
+    commands = _build_add_commands(pending)
     if update and current:
         commands.append(["npx", "skills", "update", *current, "--global", "--yes"])
     return commands, len(current)
@@ -216,10 +251,7 @@ def _parse_args(arguments: list[str]) -> argparse.Namespace:
 
 def _check_skill_directories(agents: list[str]) -> None:
     home = Path.home()
-    for agent in agents:
-        relative_path = GLOBAL_SKILL_DIRS.get(agent)
-        if relative_path is None:
-            raise ManifestError(f"unsupported agent in manifest: {agent}")
+    for relative_path in _skill_directories(agents):
         target = home / relative_path
         if target.is_symlink():
             raise ManifestError(f"skill directory is a symlink: {target}")
