@@ -79,6 +79,9 @@ skills:
 - name: drawio-academic-skills
   source_type: github
   source_url: https://github.com/bahayonghang/drawio-skills.git
+- name: ego-browser
+  source_type: github
+  source_url: https://github.com/citrolabs/ego-lite.git
 - name: eli5
   source_type: github
   source_url: https://github.com/anthropics/claude-plugins-community.git
