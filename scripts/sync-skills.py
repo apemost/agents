@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from collections.abc import Iterable
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -148,9 +150,7 @@ def _skill_directories(agents: list[str]) -> set[Path]:
     return directories
 
 
-def _is_current(skill: dict[str, Any], entry: dict[str, Any] | None) -> bool:
-    if entry is None:
-        return False
+def _is_current(skill: dict[str, Any], entry: dict[str, Any]) -> bool:
     source_type = skill["source_type"]
     if entry.get("sourceType") != source_type:
         return False
@@ -185,6 +185,10 @@ def _build_add_commands(skills: list[dict[str, Any]]) -> list[list[str]]:
     return commands
 
 
+def _build_update_command(names: Iterable[str]) -> list[str]:
+    return ["npx", "skills", "update", *names, "--global", "--yes"]
+
+
 def _check_skill_targets(skill: dict[str, Any], *, tracked: bool) -> None:
     home = Path.home()
     name = skill["name"]
@@ -208,22 +212,68 @@ def _check_skill_targets(skill: dict[str, Any], *, tracked: bool) -> None:
 
 def _plan_commands(
     manifest: dict[str, Any], lock: dict[str, dict[str, Any]], *, update: bool
-) -> tuple[list[list[str]], int]:
+) -> tuple[list[list[str]], dict[str, str]]:
     pending: list[dict[str, Any]] = []
-    current: list[str] = []
+    current: dict[str, str] = {}
     agents = manifest["agents"]
     for skill in manifest["skills"]:
         entry = lock.get(skill["name"])
         _check_skill_targets(skill, tracked=entry is not None)
         # The update command has no --agent option for preserving an explicit scope.
-        if _is_current(skill, entry) and not (update and skill["agents"] != agents):
-            current.append(skill["name"])
-        else:
+        if (
+            entry is None
+            or not _is_current(skill, entry)
+            or (update and skill["agents"] != agents)
+        ):
             pending.append(skill)
+            continue
+
+        # These are the source labels printed by the global update command.
+        key = "sourceBaseUrl" if skill["source_type"] == "well-known" else "source"
+        source = entry.get(key)
+        current[skill["name"]] = source if isinstance(source, str) else ""
     commands = _build_add_commands(pending)
     if update and current:
-        commands.append(["npx", "skills", "update", *current, "--global", "--yes"])
-    return commands, len(current)
+        commands.append(_build_update_command(current))
+    return commands, current
+
+
+def _run_update(command: list[str], sources: dict[str, str]) -> int:
+    """Retry source checks once, without repeating successful updates."""
+    # skills 1.11 reports source failures only as text. Prefer structured
+    # output if the CLI adds it, and propagate any unrecognized failure.
+    failed_sources: set[str] = set()
+    failed_count = 0
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, text=True, errors="replace"
+    ) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            message = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+            if match := re.fullmatch(r"✗ Failed to check skills from (\S+)", message):
+                failed_sources.add(match[1])
+            elif match := re.fullmatch(r"Failed to update (\d+) skill\(s\)", message):
+                failed_count = int(match[1])
+
+    if process.returncode != 1 or not failed_sources:
+        return process.returncode
+
+    # A partial match could hide other failures in the same update.
+    retry = [name for name, source in sources.items() if source in failed_sources]
+    matched_sources = {sources[name] for name in retry}
+    if len(retry) != failed_count or matched_sources != failed_sources:
+        return process.returncode
+
+    print(
+        f"sync-skills: Retrying one source at a time for {', '.join(retry)}",
+        file=sys.stderr,
+    )
+    return subprocess.run(
+        _build_update_command(retry),
+        env={**os.environ, "SKILLS_CLONE_CONCURRENCY": "1"},
+        check=False,
+    ).returncode
 
 
 def _parse_args(arguments: list[str]) -> argparse.Namespace:
@@ -271,14 +321,14 @@ def main(arguments: list[str] | None = None) -> int:
         _validate_manifest(manifest)
         _check_skill_directories(manifest["agents"])
         lock = _load_lock()
-        commands, current_count = _plan_commands(manifest, lock, update=args.update)
+        commands, current = _plan_commands(manifest, lock, update=args.update)
     except (KeyError, ManifestError, TypeError) as error:
         print(f"sync-skills: error: {error}", file=sys.stderr)
         return 2
 
     if not args.apply:
         print("Preview only; pass --apply to install.")
-        print(f"Already installed: {current_count} skill(s).")
+        print(f"Already installed: {len(current)} skill(s).")
         for command in commands:
             print(shlex.join(command))
         if not commands:
@@ -295,10 +345,14 @@ def main(arguments: list[str] | None = None) -> int:
 
     failures: list[tuple[str, int]] = []
     for command in commands:
-        result = subprocess.run(command, check=False)
-        if result.returncode != 0:
-            label = command[3] if command[2] == "add" else "update"
-            failures.append((label, result.returncode))
+        if command[2] == "update":
+            label = "update"
+            returncode = _run_update(command, current)
+        else:
+            label = command[3]
+            returncode = subprocess.run(command, check=False).returncode
+        if returncode != 0:
+            failures.append((label, returncode))
     if failures:
         for source, returncode in failures:
             print(

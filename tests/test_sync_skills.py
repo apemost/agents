@@ -103,6 +103,11 @@ class SkillInstallerTests(unittest.TestCase):
             'printf \'%s\\t\' "$@" >> "$NPX_LOG"\n'
             "printf '\\n' >> \"$NPX_LOG\"\n"
             f"{failure}"
+            'if [ "$2" = update ] && [ -n "$FAKE_UPDATE_ERROR" ]; then\n'
+            '  if [ "$SKILLS_CLONE_CONCURRENCY" = 1 ]; then exit "$RETRY_STATUS"; fi\n'
+            "  printf '%s\\n' \"$FAKE_UPDATE_ERROR\"\n"
+            "  exit 1\n"
+            "fi\n"
             "exit 0\n",
             encoding="utf-8",
         )
@@ -604,6 +609,76 @@ class SkillInstallerTests(unittest.TestCase):
             calls[1],
             ["skills", "update", "alpha", "gamma", "--global", "--yes"],
         )
+
+    def run_failed_update(
+        self, output: str, *, retry_status: int = 0
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        fake_bin, log = self.make_fake_toolchain()
+        log.write_text("", encoding="utf-8")
+        result = self.run_installer(
+            "--update",
+            "--apply",
+            extra_env={
+                "PATH": str(fake_bin),
+                "NPX_LOG": str(log),
+                "SKILLS_CLONE_CONCURRENCY": "4",
+                "FAKE_UPDATE_ERROR": output,
+                "RETRY_STATUS": str(retry_status),
+            },
+        )
+        calls = [line.rstrip("\t").split("\t") for line in log.read_text().splitlines()]
+        return result, calls
+
+    def test_retry_only_skills_from_failed_source_checks(self) -> None:
+        self.write_installed_state("alpha", "beta", "gamma")
+        result, calls = self.run_failed_update(
+            "  \x1b[38;5;102m✗ Failed to check skills from example/one\x1b[0m\n"
+            "Failed to update 2 skill(s)"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Failed to check skills from example/one", result.stdout)
+        self.assertIn("Retrying", result.stderr)
+        self.assertEqual(
+            calls,
+            [
+                ["skills", "update", "alpha", "beta", "gamma", "--global", "--yes"],
+                ["skills", "update", "alpha", "beta", "--global", "--yes"],
+            ],
+        )
+
+    def test_failed_retry_stops_after_one_attempt_and_preserves_failure(self) -> None:
+        self.write_installed_state("alpha", "gamma")
+        result, calls = self.run_failed_update(
+            "  ✗ Failed to check skills from example/one\n"
+            "  ✗ Failed to check skills from https://skills.example.com\n"
+            "Failed to update 2 skill(s)",
+            retry_status=9,
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1], "add")
+        self.assertEqual(
+            calls[1], ["skills", "update", "alpha", "gamma", "--global", "--yes"]
+        )
+        self.assertEqual(calls[2], calls[1])
+        self.assertIn("source failed (9)", result.stderr)
+
+    def test_unrelated_update_failures_are_not_hidden_by_retries(self) -> None:
+        self.write_installed_state("alpha", "beta", "gamma")
+        for output in (
+            "  ✗ Failed to check skills from example/one\nFailed to update 3 skill(s)",
+            "  ✗ Failed to check skills from example/one\n"
+            "  ✗ Failed to check skills from unknown/source\n"
+            "Failed to update 2 skill(s)",
+            "  ✗ Failed to check skills from example/one",
+            "npm error",
+        ):
+            with self.subTest(output=output):
+                result, calls = self.run_failed_update(output)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(len(calls), 1)
 
     def test_untracked_existing_skill_is_a_conflict(self) -> None:
         """Catch overwriting a user skill when the CLI lock has no owner record."""
