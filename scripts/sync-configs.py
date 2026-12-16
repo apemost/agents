@@ -76,6 +76,12 @@ CONFIG_SPECS = (
     ),
     ConfigSpec(Path("kimi-code/config.toml"), Path(".kimi-code/config.toml"), "toml"),
     ConfigSpec(
+        Path("opencode/cli.json"),
+        Path("opencode/cli.json"),
+        "json",
+        xdg_config=True,
+    ),
+    ConfigSpec(
         Path("opencode/opencode.json"),
         Path("opencode/opencode.json"),
         "json",

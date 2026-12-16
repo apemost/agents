@@ -106,6 +106,7 @@ class SyncConfigsTests(unittest.TestCase):
             self.home / ".codex/rules/agent.rules",
             self.home / ".gemini/antigravity-cli/settings.json",
             self.home / ".kimi-code/config.toml",
+            self.home / ".config/opencode/cli.json",
             self.home / ".config/opencode/opencode.json",
         ]
 
@@ -141,6 +142,31 @@ class SyncConfigsTests(unittest.TestCase):
         )
         self.assertNotIn(original["permissions"][0], result["permissions"])
 
+    def test_opencode_cli_preview_and_merge_preserve_custom_preferences(self) -> None:
+        """Verify the CLI patch updates managed preferences and keeps user settings."""
+        original = {
+            "theme": {"name": "tokyonight"},
+            "session": {"permissions": "prompt", "thinking": "show", "scrollbar": True},
+        }
+        target = self.write_home_file(".config/opencode/cli.json", json.dumps(original))
+        patch = json.loads((REPO_ROOT / "config/opencode/cli.json").read_text())
+
+        preview = self.run_sync("--preview")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn(str(target), preview.stdout)
+        self.assertEqual(json.loads(target.read_text()), original)
+
+        applied = self.run_sync()
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(
+            json.loads(target.read_text()),
+            {
+                **original,
+                **patch,
+                "session": {**original["session"], **patch["session"]},
+            },
+        )
+
     def test_opencode_uses_xdg_config_home(self) -> None:
         """Catch writing OpenCode settings to a directory the client ignores."""
         config_home = self.home / "custom-config"
@@ -148,6 +174,11 @@ class SyncConfigsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((config_home / "opencode/opencode.json").is_file())
         self.assertFalse((self.home / ".config/opencode/opencode.json").exists())
+        self.assertEqual(
+            json.loads((config_home / "opencode/cli.json").read_text()),
+            json.loads((REPO_ROOT / "config/opencode/cli.json").read_text()),
+        )
+        self.assertFalse((self.home / ".config/opencode/cli.json").exists())
 
     def test_opencode_repairs_permission_order_even_when_values_match(self) -> None:
         """Catch treating reordered last-match-wins rules as unchanged."""
@@ -1387,6 +1418,7 @@ class InstallScriptTests(unittest.TestCase):
                 self.home / ".codex/rules/agent.rules",
                 self.home / ".gemini/antigravity-cli/settings.json",
                 self.home / ".kimi-code/config.toml",
+                self.home / ".config/opencode/cli.json",
                 self.home / ".config/opencode/opencode.json",
             )
         }
@@ -1554,6 +1586,7 @@ class InstallScriptTests(unittest.TestCase):
             self.home / ".codex/rules/agent.rules",
             self.home / ".gemini/antigravity-cli/settings.json",
             self.home / ".kimi-code/config.toml",
+            self.home / ".config/opencode/cli.json",
             self.home / ".config/opencode/opencode.json",
         ]
         first_link_metadata = {
